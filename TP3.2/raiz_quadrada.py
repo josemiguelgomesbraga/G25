@@ -9,7 +9,6 @@ __generated_with = "0.25.0"
 app = marimo.App(width="medium")
 
 with app.setup:
-    # [LLM] Imports adicionais gerados por Claude (Anthropic).
     import marimo as mo
     import z3
     import math
@@ -17,14 +16,10 @@ with app.setup:
     import threading
 
 
-@app.cell
+@app.cell(hide_code=True)
 def _():
     mo.md(r"""
     # TP3 · Exercício 2: raiz quadrada inteira
-
-    **Grupo 25**
-
-    > **Parte do código foi escrita em diálogo com um assistente LLM (Claude), e foi revista e testada pelo grupo."**.
 
     ## Problema
 
@@ -86,7 +81,7 @@ def _():
 
 
 @app.class_definition
-# [LLM] Estrutura de dados do CFA, parametrizada por w, B e tipo:
+# Estrutura de dados do CFA, parametrizada por w, B e tipo:
 # "BitVec" (sem sinal), "Int" ou "BitVecSinal" (complemento para dois, extensão bónus).
 class CFA:
     LOCAIS = ["system", "loop", "body", "stop", "error"]
@@ -188,20 +183,12 @@ class CFA:
 
 @app.cell
 def _():
-    # [LLM] O CFA em forma de tabela e os transformadores wp_ℓ(Q), com Q genérico.
-    _cfa = CFA(4, 9, "BitVec")
-    _tabela = mo.ui.table(
+    # O CFA em forma de tabela.
+    mo.ui.table(
         [{"ramo": f"{l} → {l2}", "guarda sw": g, "atualização": a}
          for (l, l2), (g, a) in CFA.GUARDAS_TXT.items()],
         selection=None,
     )
-    _sorts = [x.sort() for x in _cfa.X]
-    _Q = {l: z3.Function(f"Q_{l}", *_sorts, z3.BoolSort())(*_cfa.X) for l in CFA.LOCAIS}
-    _wps = "\n".join(f"wp_{l}(Q) = {_cfa.wp(l, _Q)}" for l in CFA.LOCAIS)
-    mo.vstack([
-        _tabela,
-        mo.md(f"**Transformadores wp (exemplo com w = 4, B = 9):**\n```\n{_wps}\n```"),
-    ])
     return
 
 
@@ -217,7 +204,7 @@ def _():
     $$
     \top \to Q_{system}(X) \qquad
     Q_\ell(X) \wedge \mathsf{sw}_{\ell,\ell'}(X) \to Q_{\ell'}(u_{\ell,\ell'}(X)) \qquad
-    Q_{stop}(X) \to \mathsf{post}(X) \qquad
+    Q_{stop}(X) \wedge \neg\mathsf{post}(X) \to \bot \qquad
     Q_{error}(X) \to \bot
     $$
 
@@ -244,7 +231,7 @@ def _():
 
 @app.cell
 def _():
-    # [LLM] Geração dos dois sistemas de CHCs a partir do CFA.
+    # Geração dos dois sistemas de CHCs a partir do CFA.
     # Cada sistema é um dicionário com o CFA, as variáveis de predicado e uma função
     # gera(P) que produz as cláusulas para uma interpretação P: local -> (args -> BoolRef).
     # Assim, as mesmas cláusulas servem para o Spacer (P = predicados por interpretar)
@@ -263,7 +250,7 @@ def _():
             for (l, l2) in cfa.ramos:
                 cl.append(z3.Implies(z3.And(Q(l)(*X), cfa.sw(l, l2)(*X)),
                                      Q(l2)(*cfa.u(l, l2)(*X))))
-            cl.append(z3.Implies(Q("stop")(*X), cfa.post(n, r)))
+            cl.append(z3.Implies(z3.And(Q("stop")(*X), z3.Not(cfa.post(n, r))), z3.BoolVal(False)))
             cl.append(z3.Implies(Q("error")(*X), z3.BoolVal(False)))
             return cl
 
@@ -287,7 +274,7 @@ def _():
 
 @app.cell
 def _(bmc):
-    # [LLM] Resolução com o Spacer e validação dos modelos.
+    # Resolução com o Spacer e validação dos modelos.
     def valido(f, timeout_ms=60_000):
         """True se f é válida, False se tem contra-exemplo, None se desconhecido."""
         s = z3.Solver()
@@ -299,29 +286,64 @@ def _(bmc):
     def spacer(chcs, timeout=10):
         """Resolve o sistema com o Spacer (timeout em segundos).
         Devolve um dicionário com "res" em {"sat", "unsat", "unknown"} e:
-        "modelo" (uma asserção por local) se sat; "contraexemplo" (traço BMC) se unsat."""
+        "modelo" (uma asserção por local) se sat; "contraexemplo" (traço BMC) se unsat.
+
+        Usa a API Fixedpoint do Z3 com o motor Spacer. As cláusulas com cabeça ⊥ passam a
+        ter cabeça Err() e pergunta-se se Err é derivável:
+        Err não derivável ⇔ o sistema de CHCs tem modelo (sat)."""
         cfa, preds = chcs["cfa"], chcs["preds"]
-        s = z3.SolverFor("HORN")
-        s.set("timeout", int(timeout * 1000))
+        X = cfa.X
+        fp = z3.Fixedpoint()
+        fp.set(engine="spacer")
+        # Desligar as transformações que eliminam predicados, para obter um invariante
+        # para cada local.
+        for _p in ("xform.slice", "xform.inline_linear", "xform.inline_eager"):
+            try:
+                fp.set(_p, False)
+            except z3.Z3Exception:
+                pass
+        Err = z3.Function(f"Err_{chcs['nome']}_{cfa.tipo}{cfa.w}_{cfa.B}", z3.BoolSort())
+        for P in preds.values():
+            fp.register_relation(P)
+        fp.register_relation(Err)
+        fp.declare_var(*X)
         for cl in chcs["gera"](lambda l: preds[l]):
-            s.add(z3.ForAll(cfa.X, cl))
-        # O Spacer nem sempre respeita o parâmetro timeout; o temporizador interrompe o Z3.
+            if z3.is_app_of(cl, z3.Z3_OP_IMPLIES):
+                corpo, cabeca = cl.arg(0), cl.arg(1)
+                fp.add_rule(Err() if z3.is_false(cabeca) else cabeca, corpo)
+            else:
+                fp.add_rule(cl)  # facto
+        # O Spacer nem sempre respeita timeouts; o temporizador interrompe o Z3.
         alarme = threading.Timer(timeout, z3.main_ctx().interrupt)
         t0 = time.perf_counter()
         alarme.start()
         try:
-            r = s.check()
+            r = fp.query(Err())
+        except z3.Z3Exception as e:
+            r, razao = z3.unknown, e.value
+            if isinstance(razao, bytes):
+                razao = razao.decode()
+        else:
+            razao = fp.reason_unknown() if r == z3.unknown else ""
+            if isinstance(razao, bytes):
+                razao = razao.decode()
         finally:
             alarme.cancel()
         dt = time.perf_counter() - t0
-        if r == z3.sat:
-            m = s.model()
-            modelo = {l: m.eval(preds[l](*cfa.X), model_completion=True) for l in preds}
+        if r == z3.unsat:  # Err não derivável: o sistema tem modelo
+            capas = {l: fp.get_cover_delta(-1, P) for l, P in preds.items()}
+            # Na capa, Var(i) representa um argumento do predicado; escolhe-se a ordem
+            # dos argumentos que torna todas as cláusulas válidas.
+            modelo = {l: z3.substitute_vars(e, *X) for l, e in capas.items()}
+            if not valida_modelo(chcs, modelo):
+                alt = {l: z3.substitute_vars(e, *reversed(X)) for l, e in capas.items()}
+                if valida_modelo(chcs, alt):
+                    modelo = alt
             return {"res": "sat", "modelo": modelo, "tempo": dt}
-        if r == z3.unsat:
+        if r == z3.sat:  # Err derivável: o sistema não tem modelo
             traco = bmc(cfa) if cfa.w <= 10 else None  # "quando possível"
             return {"res": "unsat", "contraexemplo": traco, "tempo": dt}
-        return {"res": "unknown", "razao": s.reason_unknown(), "tempo": dt}
+        return {"res": "unknown", "razao": razao, "tempo": dt}
 
     def valida_modelo(chcs, modelo):
         """Substitui cada incógnita pela asserção do modelo e verifica que
@@ -338,27 +360,17 @@ def _(bmc):
 
 @app.cell
 def _():
-    ws_ui = mo.ui.multiselect(options=["4", "6", "8", "10", "12"], value=["4", "6"],
+    # Valores de w e timeout usados nas alíneas 2, 3, 4 e na variante com sinal.
+    ws_ui = mo.ui.multiselect(options=["4", "6", "8", "10", "12"], value=["4"],
                               label="valores de w")
     timeout_ui = mo.ui.number(start=1, stop=600, value=10, label="timeout do Spacer (s)")
-    botao_r2 = mo.ui.run_button(label="Correr alínea 2")
-    mo.vstack([ws_ui, timeout_ui, botao_r2])
-    return botao_r2, timeout_ui, ws_ui
+    mo.vstack([ws_ui, timeout_ui])
+    return timeout_ui, ws_ui
 
 
 @app.cell
-def _(
-    B_max,
-    botao_r2,
-    chcs_pos,
-    chcs_pre,
-    spacer,
-    timeout_ui,
-    valida_modelo,
-    ws_ui,
-):
-    # [LLM] Alínea 2: os dois sistemas, em BitVec e Int, com B = B_max(w).
-    mo.stop(not botao_r2.value, mo.md("*Carrega no botão para correr o Spacer.*"))
+def _(B_max, chcs_pos, chcs_pre, spacer, timeout_ui, valida_modelo, ws_ui):
+    # Alínea 2: os dois sistemas, em BitVec e Int, com B = B_max(w).
     _casos = [(w, tipo, gerador)
               for w in sorted(int(x) for x in ws_ui.value)
               for tipo in ("BitVec", "Int")
@@ -382,8 +394,25 @@ def _():
     mo.md(r"""
     ### Limites encontrados
 
-    *(Escrever aqui com base na tabela: até que valor de $w$ o Spacer resolve em `BitVec`,
-    o que acontece em `Int` com a pós-condição não linear, e diferenças entre os dois sistemas.)*
+    A tabela acima é recalculada a cada execução. Os tempos variam ligeiramente e, em `Int`, o
+    próprio resultado pode variar, porque o Spacer usa heurísticas internas. As conclusões
+    seguintes mantêm-se de uma execução para outra:
+
+    * **`BitVec`.** Para $w$ pequeno, os dois sistemas resolvem-se e os modelos são validados.
+      O domínio é finito e o Spacer trabalha com a representação em bits, pelo que o custo
+      cresce rapidamente com $w$. Para $w$ maior, ou com um *timeout* curto, também em
+      `BitVec` o Spacer pode dar `unknown`.
+    * **Pré vs. pós.** Em `BitVec`, o sistema orientado às pré-condições foi, nas nossas
+      experiências, sempre bastante mais rápido. Com $w$ a crescer, o sistema pós chega a esgotar
+      o *timeout* enquanto o pré ainda responde. Por isso a alínea 3 tenta primeiro o sistema pré.
+    * **`Int`.** O Spacer é pouco fiável: dá frequentemente `unknown` por esgotar o *timeout*, e
+      o mesmo sistema pode umas vezes resolver-se e outras não. A causa é a pós-condição
+      **não linear** ($r^2 \le n < (r+1)^2$) e o invariante de que precisa ($s = (r+1)^2$),
+      porque o Spacer está preparado sobretudo para aritmética linear.
+    * **Consequência.** As provas das alíneas 3 e 4 usam `BitVec`, onde as respostas são
+      estáveis. O Spacer nunca dá uma resposta errada: quando responde `sat`, o modelo é
+      validado; quando responde `unsat`, há um traço de erro validado. O que varia é apenas
+      se consegue responder dentro do *timeout*.
     """)
     return
 
@@ -408,7 +437,9 @@ def _():
     $n = \texttt{B\_max}(w)$ leva a `error`.
 
     **Provas para cada $w$:**
-    * **Segurança com $B$:** o sistema `chcs_pos` tem modelo, e o modelo é validado.
+    * **Segurança com $B$:** o sistema de CHCs tem modelo, e o modelo é validado. Tenta-se
+      primeiro o sistema pré, que nas experiências da alínea 2 foi o mais rápido em `BitVec`,
+      e, se este não responder, o sistema pós (função `resolve`).
     * **Insegurança com $B+1$:** o sistema não tem modelo, e há um traço concreto até `error`,
       obtido por BMC e validado contra o CFA.
     """)
@@ -417,7 +448,7 @@ def _():
 
 @app.cell
 def _():
-    # [LLM] Fórmula deduzida na alínea 3 e execução direta do programa (oráculo dos testes).
+    # Fórmula deduzida na alínea 3 e execução direta do programa (oráculo dos testes).
     def B_max(w):
         assert w % 2 == 0, "w tem de ser par"
         return (2 ** (w // 2) - 1) ** 2
@@ -438,7 +469,7 @@ def _():
 
 @app.cell
 def _(B_max, executa):
-    # [LLM] Teste exaustivo: todos os 0 <= n < 2^w, para w = 2, 4, ..., 12.
+    # Teste exaustivo: todos os 0 <= n < 2^w, para w = 2, 4, ..., 12.
     _linhas = []
     for _w in range(2, 13, 2):
         _res = [executa(_n, _w) for _n in range(2**_w)]
@@ -453,7 +484,7 @@ def _(B_max, executa):
 
 @app.cell
 def _():
-    # [LLM] BMC sobre o CFA e validação de traços.
+    # BMC sobre o CFA e validação de traços.
     def bmc(cfa, K=None):
         """Procura um traço de K passos, a partir de system, que termine em error."""
         if K is None:
@@ -505,48 +536,38 @@ def _():
 
 
 @app.cell
-def _():
-    botao_r3 = mo.ui.run_button(label="Correr alínea 3")
-    botao_r3
-    return (botao_r3,)
+def _(chcs_pos, chcs_pre, spacer):
+    # Resolve o sistema de um CFA tentando primeiro o sistema pré (nas experiências da
+    # alínea 2 foi o mais rápido em BitVec) e, se este não responder, o sistema pós.
+    def resolve(cfa, timeout):
+        for gerador in (chcs_pre, chcs_pos):
+            chcs = gerador(cfa)
+            r = spacer(chcs, timeout)
+            if r["res"] != "unknown":
+                break
+        return chcs, r
+
+    return (resolve,)
 
 
 @app.cell
-def _(
-    B_max,
-    bmc,
-    botao_r3,
-    chcs_pos,
-    spacer,
-    timeout_ui,
-    valida_modelo,
-    valida_traco,
-    ws_ui,
-):
-    # [LLM] Alínea 3: segurança com B_max(w) e insegurança com B_max(w)+1 (BitVec).
-    mo.stop(not botao_r3.value, mo.md("*Carrega no botão para correr as provas.*"))
+def _(B_max, bmc, resolve, timeout_ui, valida_modelo, valida_traco, ws_ui):
+    # Alínea 3: segurança com B_max(w) e insegurança com B_max(w)+1 (BitVec).
     _linhas = []
     for _w in mo.status.progress_bar(sorted(int(x) for x in ws_ui.value), title="Alínea 3"):
-        _cfa_seg = CFA(_w, B_max(_w))
-        _chcs = chcs_pos(_cfa_seg)
-        _r = spacer(_chcs, timeout_ui.value)
+        _chcs, _r = resolve(CFA(_w, B_max(_w)), timeout_ui.value)
         _cfa_ins = CFA(_w, B_max(_w) + 1)
-        _r2 = spacer(chcs_pos(_cfa_ins), timeout_ui.value)
+        _chcs2, _r2 = resolve(_cfa_ins, timeout_ui.value)
         _traco = _r2.get("contraexemplo") or bmc(_cfa_ins)
         _linhas.append({
             "w": _w, "B": B_max(_w),
-            "B: Spacer": _r["res"],
+            "B: Spacer": f"{_r['res']} (sistema {_chcs['nome']})",
             "B: modelo validado?": valida_modelo(_chcs, _r["modelo"]) if _r["res"] == "sat" else "—",
-            "B+1: Spacer": _r2["res"],
+            "B+1: Spacer": f"{_r2['res']} (sistema {_chcs2['nome']})",
             "B+1: traço válido até error?": valida_traco(_cfa_ins, _traco),
             "B+1: n do traço": _traco[0]["n"] if _traco else "—",
         })
-    _exemplo = bmc(CFA(4, B_max(4) + 1))
-    mo.vstack([
-        mo.ui.table(_linhas, selection=None),
-        mo.md(f"**Traço de erro para w = 4, B = {B_max(4) + 1}:**"),
-        mo.ui.table(_exemplo or [], selection=None),
-    ])
+    mo.ui.table(_linhas, selection=None)
     return
 
 
@@ -578,7 +599,7 @@ def _():
 
 @app.cell
 def _():
-    # [LLM] Função de ranking e sistema de CHCs para a terminação.
+    # Função de ranking e sistema de CHCs para a terminação.
     def rho(cfa, X):
         n, _r, s, _t = X
         if cfa.sinal:
@@ -614,16 +635,8 @@ def _():
 
 
 @app.cell
-def _():
-    botao_r4 = mo.ui.run_button(label="Correr alínea 4")
-    botao_r4
-    return (botao_r4,)
-
-
-@app.cell
-def _(botao_r4, chcs_ranking, spacer, timeout_ui, valida_modelo, ws_ui):
-    # [LLM] Alínea 4: verificação da função de ranking com o Spacer (B = 2^w: qualquer n).
-    mo.stop(not botao_r4.value, mo.md("*Carrega no botão para verificar a terminação.*"))
+def _(chcs_ranking, spacer, timeout_ui, valida_modelo, ws_ui):
+    # Alínea 4: verificação da função de ranking com o Spacer (B = 2^w: qualquer n).
     _linhas = []
     _casos = [(w, tipo) for w in sorted(int(x) for x in ws_ui.value) for tipo in ("BitVec", "Int")]
     for (_w, _tipo) in mo.status.progress_bar(_casos, title="Alínea 4"):
@@ -668,7 +681,7 @@ def _():
 
 @app.cell
 def _(B_max):
-    # [LLM] Bónus: fórmula para inteiros com sinal e teste exaustivo.
+    # Bónus: fórmula para inteiros com sinal e teste exaustivo.
     def B_max_sinal(w):
         assert w % 2 == 0, "w tem de ser par"
         return math.isqrt(2 ** (w - 1) - 1) ** 2
@@ -702,42 +715,58 @@ def _(B_max):
 
 
 @app.cell
-def _():
-    botao_bonus = mo.ui.run_button(label="Correr variante com sinal")
-    botao_bonus
-    return (botao_bonus,)
-
-
-@app.cell
 def _(
     B_max_sinal,
-    botao_bonus,
-    chcs_pos,
-    spacer,
+    bmc,
+    resolve,
     timeout_ui,
     valida_modelo,
     valida_traco,
     ws_ui,
 ):
-    # [LLM] Bónus: segurança com B_max_sinal(w) e insegurança com B_max_sinal(w)+1.
-    mo.stop(not botao_bonus.value, mo.md("*Carrega no botão para correr a variante com sinal.*"))
+    # Bónus: segurança com B_max_sinal(w) e insegurança com B_max_sinal(w)+1.
     _linhas = []
     for _w in mo.status.progress_bar(sorted(int(x) for x in ws_ui.value), title="Com sinal"):
         _B = B_max_sinal(_w)
-        _chcs = chcs_pos(CFA(_w, _B, "BitVecSinal"))
-        _r = spacer(_chcs, timeout_ui.value)
+        _chcs, _r = resolve(CFA(_w, _B, "BitVecSinal"), timeout_ui.value)
         _cfa_ins = CFA(_w, _B + 1, "BitVecSinal")
-        _r2 = spacer(chcs_pos(_cfa_ins), timeout_ui.value)
-        _traco = _r2.get("contraexemplo")
+        _chcs2, _r2 = resolve(_cfa_ins, timeout_ui.value)
+        _traco = _r2.get("contraexemplo") or bmc(_cfa_ins)
         _linhas.append({
             "w": _w, "B": _B,
-            "B: Spacer": _r["res"],
+            "B: Spacer": f"{_r['res']} (sistema {_chcs['nome']})",
             "B: modelo validado?": valida_modelo(_chcs, _r["modelo"]) if _r["res"] == "sat" else "—",
-            "B+1: Spacer": _r2["res"],
+            "B+1: Spacer": f"{_r2['res']} (sistema {_chcs2['nome']})",
             "B+1: traço válido até error?": valida_traco(_cfa_ins, _traco) if _traco else "—",
             "B+1: n do traço": _traco[0]["n"] if _traco else "—",
         })
     mo.ui.table(_linhas, selection=None)
+    return
+
+
+@app.cell
+def _():
+    mo.md(r"""
+    ## Uso de LLM
+
+    Neste trabalho utilizámos um LLM (Claude, da Anthropic) como apoio.
+
+    **Utilização mais extensa**, nas partes mais difíceis do trabalho:
+    * **Resolução com o Spacer** (função `spacer`): uso da API `Fixedpoint` do Z3 (cláusulas
+      com cabeça $\bot$ convertidas em regras com cabeça `Err()`), desativação das opções
+      `xform.*` para obter um invariante por local, interrupção por *timeout* com
+      `threading.Timer` e extração do modelo com `get_cover_delta` e `substitute_vars`.
+    * **Sistema de CHCs orientado às pré-condições** (`chcs_pre`): formulação através do
+      complemento $P_\ell$ da pré-condição, para que o sistema fique na forma de Horn.
+    * **Codificação do *overflow* e das larguras de bits**: `BVAddNoOverflow`, extensões
+      `ZeroExt`/`SignExt` na pós-condição e escolha entre comparações com e sem sinal.
+    * **Terminação** (`rho`, `chcs_ranking`): função de *ranking* em $w+2$ bits e codificação
+      das condições de *ranking* como CHCs, compondo a iteração `loop → body → loop`.
+
+    **Utilização pontual**, em certas partes do restante código: estrutura da classe `CFA`,
+    validação de modelos (`valida_modelo`), BMC e validação de traços (`bmc`, `valida_traco`),
+    dedução de `B_max` e `B_max_sinal`, testes exaustivos e células de apresentação.
+    """)
     return
 
 
